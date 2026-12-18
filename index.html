@@ -132,6 +132,12 @@ code,.mono{font-family:var(--mono);font-size:12px;letter-spacing:0}
 .chip.warn{color:var(--warn);border-color:var(--warn)}
 .shoot{font-size:14px;margin-bottom:12px}
 .warnings{margin:12px 0 0;padding:10px 0 10px 22px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);color:var(--warn);font-size:13px}
+/* RAW の埋め込みプレビューは Orientation タグに合わせて CSS で回転する */
+img.raw{image-orientation:none}
+.preview img.rot90{max-width:238px;max-height:278px}
+.raw-note{margin:12px 0 0;padding:10px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);color:var(--mute);font-size:13px}
+.locked{font-size:12px;letter-spacing:.06em;color:var(--mute);white-space:nowrap;cursor:help}
+input[readonly]{color:var(--mute);border-bottom-style:dotted}
 
 /* 全タグ */
 .tag-table{width:100%;border-collapse:collapse;font-size:13px;border-top:1px solid var(--line)}
@@ -208,12 +214,12 @@ dialog::backdrop{background:rgb(0 0 0/.35)}
     <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><circle cx="12" cy="12" r="3.5"/><path d="M7 5l1.5-2h7L17 5"/></svg>
     <div>
       <h1>Exif エディター<small>exif</small></h1>
-      <p>JPEG・PNG・WebP の日時やメタデータを編集します。処理はすべてブラウザ内で行われ、画像は外部に送信されません。</p>
+      <p>JPEG・PNG・WebP と RAW（PEF・CR2・CR3）の日時やメタデータを編集します。処理はすべてブラウザ内で行われ、画像は外部に送信されません。</p>
     </div>
   </div>
   <div>
     <button class="btn primary" id="addBtn">＋ 画像を追加</button>
-    <input type="file" id="fileInput" multiple accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.jpe,.png,.webp" hidden>
+    <input type="file" id="fileInput" multiple accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.jpe,.png,.webp,.pef,.cr2,.cr3" hidden>
   </div>
 </header>
 
@@ -240,7 +246,7 @@ dialog::backdrop{background:rgb(0 0 0/.35)}
       <div class="dropzone">
         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent)" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         <h2>ここに画像をドロップ</h2>
-        <p>JPEG / PNG / WebP に対応（複数可）</p>
+        <p>JPEG / PNG / WebP と RAW（PENTAX の PEF、Canon の CR2・CR3）に対応（複数可）</p>
         <button class="btn primary" id="addBtn2">画像を選択</button>
         <ul class="feature-list">
           <li>撮影日時・タイムゾーンの編集、まとめて時刻をずらす</li>
@@ -248,6 +254,7 @@ dialog::backdrop{background:rgb(0 0 0/.35)}
           <li>GPS 位置情報の設定・削除</li>
           <li>全タグの一覧表示と個別編集</li>
           <li>画質は劣化しません（メタデータだけを書き換えます）</li>
+          <li>RAW は画像データやメーカー独自情報に触れず、Exif の部分だけを書き換えます</li>
         </ul>
       </div>
     </div>
@@ -427,13 +434,18 @@ const cloneExif = ex => {
   return c;
 };
 
-function parseTiff(bytes, warnings) {
+/* opts.layout   : 各IFDの位置・エントリ位置を記録するオブジェクト（RAWの書き換え用）
+ * opts.root     : 先頭IFDのキー（CR3 の CMT2 = 'exif' など）
+ * opts.noPointers: ポインタタグをたどらず、通常のエントリとして扱う
+ * opts.noIfd1   : IFD1（サムネイル）を読まない */
+function parseTiff(bytes, warnings, opts = {}) {
   if (bytes.length < 8) throw new Error('Exifデータが短すぎます');
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const bo = dv.getUint16(0);
   const le = bo === 0x4949 ? true : bo === 0x4D4D ? false : null;
   if (le === null || dv.getUint16(2, le) !== 42) throw new Error('TIFFヘッダが不正です');
   const ex = newExif(le), seen = new Set(), len = bytes.length;
+  const root = opts.root || 'ifd0', layout = opts.layout;
 
   const readIfd = (off, key) => {
     const ptr = {};
@@ -441,28 +453,33 @@ function parseTiff(bytes, warnings) {
     seen.add(off);
     let n = dv.getUint16(off, le);
     if (off + 2 + n * 12 > len) { warnings.push(`${IFD_LABEL[key]} が途中で切れています`); n = Math.floor((len - off - 2) / 12); }
+    const lay = { off, n, list: [], next: 0 };
     for (let i = 0; i < n; i++) {
       const p = off + 2 + i * 12;
       const tag = dv.getUint16(p, le), type = dv.getUint16(p + 2, le), count = dv.getUint32(p + 4, le);
+      lay.list.push({ tag, p });
       const size = TYPE_SIZE[type];
-      if (!size) { warnings.push(`${IFD_LABEL[key]} のタグ ${hex(tag)} は未知の型(${type})のため読み飛ばしました`); continue; }
-      if ((POINTER_TAGS[key] || []).includes(tag)) { ptr[tag] = type === 3 ? dv.getUint16(p + 8, le) : dv.getUint32(p + 8, le); continue; }
+      if (!size) { warnings.push(`${IFD_LABEL[key]} のタグ ${hex(tag)} は未知の型(${type})のため${layout ? '表示しません（保存時はそのまま残します）' : '読み飛ばしました'}`); continue; }
+      if (!opts.noPointers && (POINTER_TAGS[key] || []).includes(tag)) { ptr[tag] = type === 3 ? dv.getUint16(p + 8, le) : dv.getUint32(p + 8, le); continue; }
       const total = size * count;
       const at = total <= 4 ? p + 8 : dv.getUint32(p + 8, le);
-      if (at + total > len) { warnings.push(`${IFD_LABEL[key]} のタグ ${hex(tag)} はデータ位置が範囲外のため読み飛ばしました`); continue; }
+      if (at + total > len) { warnings.push(`${IFD_LABEL[key]} のタグ ${hex(tag)} はデータ位置が範囲外のため${layout ? '表示しません（保存時はそのまま残します）' : '読み飛ばしました'}`); continue; }
       ex[key][tag] = { type, count, raw: bytes.slice(at, at + total) };
     }
     const np = off + 2 + n * 12;
-    return { ptr, next: np + 4 <= len ? dv.getUint32(np, le) : 0 };
+    lay.next = np + 4 <= len ? dv.getUint32(np, le) : 0;
+    if (layout) layout[key] = lay;
+    return { ptr, next: lay.next };
   };
 
-  const r0 = readIfd(dv.getUint32(4, le), 'ifd0');
+  const r0 = readIfd(dv.getUint32(4, le), root);
+  if (root !== 'ifd0' || opts.noPointers) return ex;
   if (r0.ptr[0x8769]) {
     const r = readIfd(r0.ptr[0x8769], 'exif');
     if (r.ptr[0xA005]) readIfd(r.ptr[0xA005], 'interop');
   }
   if (r0.ptr[0x8825]) readIfd(r0.ptr[0x8825], 'gps');
-  if (r0.next) {
+  if (r0.next && !opts.noIfd1) {
     const r1 = readIfd(r0.next, 'ifd1');
     const to = r1.ptr[0x0201], tl = r1.ptr[0x0202];
     if (to && tl && to + tl <= len) ex.thumb = bytes.slice(to, to + tl);
@@ -843,16 +860,350 @@ const WEBP = {
   },
 };
 
+/* =====================================================================
+ * RAW（PEF / CR2 / CR3）
+ * 画像データやメーカー独自情報（MakerNote）は絶対位置で参照されているため、
+ * ファイル全体を組み直さず「変更したIFDだけを書き換え、新しいデータは末尾に足す」方式で保存する。
+ * ===================================================================== */
+
+/* 元のTIFFバイト列を残したまま、変更のあったIFDだけを書き換える。
+ * tree = { key, lay, kids: { ポインタタグ: 子ノード } }。lay は parseTiff の layout（新規IFDなら null）。
+ * 変更のないエントリは元の12バイトをそのまま使うので、値の位置（オフセット）は変わらない。 */
+function patchTiff(src, le, tree, cur, org) {
+  const tail = [], patches = [];
+  const base = src.length + (src.length & 1);
+  let end = base;
+  const alloc = b => {
+    const at = end;
+    tail.push(b);
+    end += b.length;
+    if (b.length & 1) { tail.push(new Uint8Array(1)); end++; }
+    if (end > 0xFFFFFFFF) throw new Error('ファイルが大きすぎます（4GB 超）');
+    return at;
+  };
+  const entryBytes = (tag, type, count, raw, val) => {
+    const b = new Uint8Array(12), dv = new DataView(b.buffer);
+    dv.setUint16(0, tag, le); dv.setUint16(2, type, le); dv.setUint32(4, count, le);
+    if (val !== undefined) dv.setUint32(8, val, le);
+    else if (raw.length <= 4) b.set(raw, 8);
+    else dv.setUint32(8, alloc(raw), le);
+    return b;
+  };
+  const write = (node, isRoot) => {
+    const { key, lay } = node, kids = node.kids || {};
+    const model = cur[key] || {}, orig = org[key] || {};
+    const ptr = {};
+    for (const t of Object.keys(kids)) { const o = write(kids[t], false); if (o) ptr[t] = o; }
+    const out = [], seen = new Set();
+    let added = false;
+    for (const { tag, p } of lay ? lay.list : []) {
+      if (seen.has(tag)) continue;
+      seen.add(tag);
+      if (kids[tag]) {
+        if (ptr[tag]) out.push({ tag, b: entryBytes(tag, 4, 1, null, ptr[tag]) });
+        else if (!kids[tag].lay) out.push({ tag, b: src.slice(p, p + 12) }); // 読めなかった子IFDへのポインタは残す
+        continue;
+      }
+      const m = model[tag], o = orig[tag];
+      if (m) out.push({ tag, b: o && entryEq(m, o) ? src.slice(p, p + 12) : entryBytes(tag, m.type, m.count, m.raw) });
+      else if (!o) out.push({ tag, b: src.slice(p, p + 12) }); // モデルに載らないエントリ（未知の型など）はそのまま残す
+    }
+    for (const t of Object.keys(model)) if (!seen.has(+t) && !kids[t]) { out.push({ tag: +t, b: entryBytes(+t, model[t].type, model[t].count, model[t].raw) }); added = true; }
+    for (const t of Object.keys(ptr)) if (!seen.has(+t)) { out.push({ tag: +t, b: entryBytes(+t, 4, 1, null, ptr[t]) }); added = true; }
+    if (!out.length && !isRoot) return 0;
+    if (added) out.sort((a, b) => a.tag - b.tag);
+    const n = out.length, ifd = new Uint8Array(2 + n * 12 + 4), dv = new DataView(ifd.buffer);
+    dv.setUint16(0, n, le);
+    out.forEach((e, i) => ifd.set(e.b, 2 + i * 12));
+    dv.setUint32(2 + n * 12, lay ? lay.next : 0, le);
+    if (lay && n <= lay.n) { // 元の場所に収まるなら上書き（余りはゼロ埋め）
+      const buf = new Uint8Array(2 + lay.n * 12 + 4);
+      buf.set(ifd);
+      if (!bytesEqual(buf, src.subarray(lay.off, lay.off + buf.length))) patches.push([lay.off, buf]);
+      return lay.off;
+    }
+    return alloc(ifd);
+  };
+  const rootOff = write(tree, true);
+  const hdr = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  if (rootOff !== hdr.getUint32(4, le)) {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, rootOff, le);
+    patches.push([4, b]);
+  }
+  const out = new Uint8Array(end);
+  out.set(src);
+  let p = base;
+  for (const t of tail) { out.set(t, p); p += t.length; }
+  for (const [at, b] of patches) out.set(b, at);
+  return out;
+}
+const EMPTY_TIFF = le => le ? new Uint8Array([0x49, 0x49, 42, 0, 8, 0, 0, 0]) : new Uint8Array([0x4D, 0x4D, 0, 42, 0, 0, 0, 8]);
+
+/* PEF・CR2: ファイル全体が TIFF 構造 */
+const TIFF_RAW = {
+  parse(u8, warnings = []) {
+    const layout = {};
+    const exif = parseTiff(u8, warnings, { layout, noIfd1: true });
+    if (!layout.ifd0) throw new Error('RAWのIFD0を読み取れませんでした');
+    return { bytes: u8, layout, exif, hasXmp: !!exif.ifd0[0x02BC], editableIfds: ['ifd0', 'exif', 'gps', 'interop'] };
+  },
+  write(c, ex, org) {
+    const L = c.layout;
+    const tree = {
+      key: 'ifd0', lay: L.ifd0, kids: {
+        [0x8769]: { key: 'exif', lay: L.exif || null, kids: { [0xA005]: { key: 'interop', lay: L.interop || null } } },
+        [0x8825]: { key: 'gps', lay: L.gps || null },
+      },
+    };
+    return patchTiff(c.bytes, ex.le, tree, ex, org);
+  },
+  // 書き出し後の検証: IFD0 以降のつながり（サムネイル・RAW本体のIFD）と CR2 の独自ヘッダが元のままか
+  check(a, b) {
+    if (a.layout.ifd0.next !== b.layout.ifd0.next) throw new Error('IFD0 の後続IFDへのつながりが変わってしまいました');
+    if (startsWithStr(a.bytes, 'CR', 8) && !bytesEqual(a.bytes.subarray(8, 16), b.bytes.subarray(8, 16))) throw new Error('CR2のヘッダが変わってしまいました');
+  },
+};
+
+/* CR3: ISO BMFF（MP4 と同じ箱構造）。Exif は moov 内 Canon 独自 uuid ボックスの CMT1〜CMT4 に入っている */
+const CR3_CANON_UUID = '85c0b687820f11e08111f4ce462b6a48';
+const CR3_XMP_UUID = 'be7acfcb97a942e89c71999491e3afac';
+const u64be = (u8, p) => u32be(u8, p) * 4294967296 + u32be(u8, p + 4);
+function readBoxes(u8, start, end) {
+  const out = [];
+  let p = start;
+  while (p + 8 <= end) {
+    let size = u32be(u8, p), hdr = 8;
+    const type = latin1(u8.subarray(p + 4, p + 8));
+    if (size === 1) { if (p + 16 > end) break; size = u64be(u8, p + 8); hdr = 16; } else if (size === 0) size = end - p;
+    if (size < hdr || p + size > end) throw new Error(`CR3のボックス構造が不正です（${type}）`);
+    const b = { type, start: p, hdr, end: p + size };
+    if (type === 'uuid' && hdr + 16 <= size) { b.uuid = Array.from(u8.subarray(p + hdr, p + hdr + 16), x => x.toString(16).padStart(2, '0')).join(''); b.hdr += 16; }
+    out.push(b);
+    p += size;
+  }
+  return out;
+}
+/* moov 内にある「ファイル先頭からの絶対位置」をすべて集める（stco / co64 と Canon の CTBO） */
+function cr3Offsets(u8, moovStart, moovEnd) {
+  const list = [];
+  const walk = (s, e) => {
+    for (const b of readBoxes(u8, s, e)) {
+      const p0 = b.start + b.hdr;
+      if (['trak', 'mdia', 'minf', 'stbl', 'edts', 'dinf'].includes(b.type) || b.uuid === CR3_CANON_UUID) walk(p0, b.end);
+      else if (b.type === 'stco' || b.type === 'co64') {
+        const w = b.type === 'co64' ? 8 : 4, n = u32be(u8, p0 + 4);
+        if (p0 + 8 + n * w > b.end) throw new Error('CR3のチャンク位置表が不正です');
+        for (let i = 0; i < n; i++) { const pos = p0 + 8 + i * w; list.push({ pos, w, val: w === 8 ? u64be(u8, pos) : u32be(u8, pos) }); }
+      } else if (b.type === 'CTBO') {
+        const len = b.end - p0;
+        let first = -1, n = 0;
+        if (len >= 4 && 4 + u32be(u8, p0) * 20 === len) { n = u32be(u8, p0); first = p0 + 4; }
+        else if (len >= 8 && 8 + u32be(u8, p0 + 4) * 20 === len) { n = u32be(u8, p0 + 4); first = p0 + 8; }
+        else throw new Error('CR3の CTBO ボックスの形式が想定と異なるため、安全に保存できません');
+        for (let i = 0; i < n; i++) { const pos = first + i * 20 + 4; list.push({ pos, w: 8, val: u64be(u8, pos), size: u64be(u8, pos + 8) }); }
+      }
+    }
+  };
+  walk(moovStart, moovEnd);
+  return list;
+}
+const CR3 = {
+  CMT: { CMT1: 'ifd0', CMT2: 'exif', CMT4: 'gps' },
+  parse(u8, warnings = []) {
+    const top = readBoxes(u8, 0, u8.length);
+    const moov = top.find(b => b.type === 'moov');
+    if (!moov) throw new Error('CR3の moov ボックスがありません');
+    const moovKids = readBoxes(u8, moov.start + moov.hdr, moov.end);
+    const canon = moovKids.find(b => b.uuid === CR3_CANON_UUID);
+    if (!canon) throw new Error('CR3に Canon のメタデータ領域がありません');
+    const kids = readBoxes(u8, canon.start + canon.hdr, canon.end);
+    const ex = newExif(true), layouts = {}, cmts = {};
+    let le = null;
+    for (const [name, key] of Object.entries(CR3.CMT)) {
+      const b = kids.find(k => k.type === name);
+      if (!b) continue;
+      const tiff = u8.subarray(b.start + b.hdr, b.end), layout = {};
+      const t = parseTiff(tiff, warnings, { root: key, noPointers: true, layout });
+      if (le === null) le = t.le;
+      else if (t.le !== le) throw new Error('CR3内のExifでバイト順が混在しているため編集できません');
+      ex[key] = t[key];
+      layouts[key] = layout[key] || null;
+      cmts[key] = { box: b, tiff };
+    }
+    if (!cmts.ifd0) throw new Error('CR3に Exif（CMT1）がありません');
+    ex.le = le;
+    return {
+      bytes: u8, moov, moovKids, canon, kids, layouts, cmts, exif: ex,
+      hasXmp: top.some(b => b.uuid === CR3_XMP_UUID), xmpFixed: true, editableIfds: ['ifd0', 'exif', 'gps'],
+    };
+  },
+  write(c, ex, org) {
+    const u8 = c.bytes, le = ex.le;
+    const box = (type, payload) => {
+      const b = new Uint8Array(8 + payload.length);
+      new DataView(b.buffer).setUint32(0, b.length);
+      for (let i = 0; i < 4; i++) b[4 + i] = type.charCodeAt(i);
+      b.set(payload, 8);
+      return b;
+    };
+    const rebox = (b, payload) => {
+      const h = u8.slice(b.start, b.start + b.hdr), dv = new DataView(h.buffer), size = h.length + payload.length;
+      if (dv.getUint32(0) === 1) { dv.setUint32(8, Math.floor(size / 4294967296)); dv.setUint32(12, size >>> 0); }
+      else { if (size > 0xFFFFFFFF) throw new Error('CR3が大きすぎます'); dv.setUint32(0, size); }
+      return concatBytes([h, payload]);
+    };
+    // 変更のあった CMT ボックスだけ作り直す
+    const fresh = {};
+    for (const [name, key] of Object.entries(CR3.CMT)) {
+      if (ifdEqual(ex[key], org[key])) continue;
+      const cm = c.cmts[key];
+      fresh[name] = box(name, patchTiff(cm ? cm.tiff : EMPTY_TIFF(le), le, { key, lay: cm ? c.layouts[key] : null }, ex, org));
+    }
+    if (!Object.keys(fresh).length) return u8;
+    const parts = [];
+    let gpsPlaced = !!c.cmts.gps || !fresh.CMT4;
+    for (const k of c.kids) {
+      parts.push(fresh[k.type] || u8.subarray(k.start, k.end));
+      if (!gpsPlaced && k.type === 'CMT3') { parts.push(fresh.CMT4); gpsPlaced = true; }
+    }
+    if (!gpsPlaced) {
+      const last = parts.findLastIndex((_, i) => /^CMT/.test(c.kids[i]?.type || ''));
+      parts.splice(last + 1, 0, fresh.CMT4);
+    }
+    const canonBox = rebox(c.canon, concatBytes(parts));
+    const moovBox = rebox(c.moov, concatBytes(c.moovKids.map(k => k === c.canon ? canonBox : u8.subarray(k.start, k.end))));
+    const out = concatBytes([u8.subarray(0, c.moov.start), moovBox, u8.subarray(c.moov.end)]);
+
+    // moov より後ろのデータ（mdat・プレビュー・XMP）がずれた分だけ、絶対位置を補正する
+    const delta = moovBox.length - (c.moov.end - c.moov.start), oldEnd = c.moov.end;
+    const before = cr3Offsets(u8, c.moov.start + c.moov.hdr, c.moov.end);
+    const after = cr3Offsets(out, c.moov.start + c.moov.hdr, c.moov.start + moovBox.length);
+    if (before.length !== after.length) throw new Error('CR3のデータ位置表を対応づけられませんでした');
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    before.forEach((o, i) => {
+      const a = after[i];
+      if (a.val !== o.val || a.w !== o.w) throw new Error('CR3のデータ位置表を対応づけられませんでした');
+      if (!o.val || o.val < oldEnd) return;
+      const nv = o.val + delta;
+      if (o.w === 4) { if (nv > 0xFFFFFFFF) throw new Error('CR3のデータ位置が 4GB を超えます'); dv.setUint32(a.pos, nv); }
+      else { dv.setUint32(a.pos, Math.floor(nv / 4294967296)); dv.setUint32(a.pos + 4, nv >>> 0); }
+      // 検証: 補正後の位置に、元と同じデータがあること
+      const n = Math.min(32, u8.length - o.val);
+      if (!bytesEqual(u8.subarray(o.val, o.val + n), out.subarray(nv, nv + n))) throw new Error('CR3のデータ位置の補正を検証できませんでした');
+    });
+    return out;
+  },
+  check(a, b) {
+    const x = cr3Offsets(a.bytes, a.moov.start + a.moov.hdr, a.moov.end), y = cr3Offsets(b.bytes, b.moov.start + b.moov.hdr, b.moov.end);
+    if (x.length !== y.length) throw new Error('CR3のデータ位置表の数が変わってしまいました');
+    x.forEach((o, i) => {
+      if (!o.val) return;
+      const n = Math.min(32, a.bytes.length - o.val);
+      if (!bytesEqual(a.bytes.subarray(o.val, o.val + n), b.bytes.subarray(y[i].val, y[i].val + n))) throw new Error('CR3のデータ位置が一致しません');
+    });
+  },
+};
+
+/* RAW 内の埋め込みJPEG（プレビュー・サムネイル）を探す。ブラウザで表示できるベースライン／プログレッシブのみ */
+function scanJpeg(u8, s) {
+  const n = u8.length;
+  let p = s + 2, w = 0, h = 0, sos = false;
+  while (p + 4 <= n) {
+    if (u8[p] !== 0xFF) return null;
+    const m = u8[p + 1];
+    if (m === 0xFF) { p++; continue; }
+    if (m === 0xD9) return w && h && sos ? { s, e: p + 2, w, h } : null;
+    if (m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { p += 2; continue; }
+    if (m === 0xD8 || m === 0x00) return null;
+    const L = (u8[p + 2] << 8) | u8[p + 3];
+    if (L < 2 || p + 2 + L > n) return null;
+    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+      if (m > 0xC2) return null; // ロスレスJPEG（CR2のRAW本体など）は表示できない
+      h = (u8[p + 5] << 8) | u8[p + 6];
+      w = (u8[p + 7] << 8) | u8[p + 8];
+    }
+    p += 2 + L;
+    if (m === 0xDA) {
+      if (!w || !h) return null;
+      sos = true;
+      for (;;) { // 圧縮データを飛ばして次のマーカーへ
+        p = u8.indexOf(0xFF, p);
+        if (p < 0 || p + 1 >= n) return null;
+        const x = u8[p + 1];
+        if (x === 0xFF) { p++; continue; }
+        if (x === 0x00 || (x >= 0xD0 && x <= 0xD7)) { p += 2; continue; }
+        break;
+      }
+    }
+  }
+  return null;
+}
+function findEmbeddedJpegs(u8, limit = 16) {
+  const out = [];
+  let p = 0;
+  while (out.length < limit) {
+    p = u8.indexOf(0xFF, p);
+    if (p < 0 || p + 3 >= u8.length) break;
+    if (u8[p + 1] === 0xD8 && u8[p + 2] === 0xFF) {
+      const j = scanJpeg(u8, p);
+      if (j) { out.push(j); p = j.e; continue; }
+    }
+    p++;
+  }
+  return out;
+}
+const RAW_PLACEHOLDER = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 90'><rect width='120' height='90' fill='#8a93a5' opacity='.25'/><text x='60' y='52' font-family='sans-serif' font-size='18' text-anchor='middle' fill='#6a7385'>RAW</text></svg>");
+function setRawPreviews(f) {
+  let list = [];
+  try { list = findEmbeddedJpegs(f.bytes); } catch (e) { /* 見つからなければ代替画像 */ }
+  const px = j => j.w * j.h;
+  const bySize = list.slice().sort((a, b) => px(a) - px(b));
+  const big = bySize.filter(j => px(j) <= 4.5e6 && Math.max(j.w, j.h) >= 1000).pop() || bySize[bySize.length - 1];
+  const small = bySize.find(j => Math.min(j.w, j.h) >= 100) || big;
+  const url = j => URL.createObjectURL(new Blob([f.bytes.subarray(j.s, j.e)], { type: 'image/jpeg' }));
+  f.url = big ? url(big) : RAW_PLACEHOLDER;
+  f.listUrl = small && small !== big ? url(small) : f.url;
+  f.rawPreview = big ? { w: big.w, h: big.h } : null;
+}
+
 const FORMATS = {
   jpeg: { mod: JPEG, mime: 'image/jpeg', ext: '.jpg', label: 'JPEG', re: /\.(jpe?g|jpe)$/i },
   png: { mod: PNG, mime: 'image/png', ext: '.png', label: 'PNG', re: /\.png$/i },
   webp: { mod: WEBP, mime: 'image/webp', ext: '.webp', label: 'WebP', re: /\.webp$/i },
+  pef: { mod: TIFF_RAW, mime: 'image/x-pentax-pef', ext: '.pef', label: 'PEF', re: /\.pef$/i, raw: true },
+  cr2: { mod: TIFF_RAW, mime: 'image/x-canon-cr2', ext: '.cr2', label: 'CR2', re: /\.cr2$/i, raw: true },
+  cr3: { mod: CR3, mime: 'image/x-canon-cr3', ext: '.cr3', label: 'CR3', re: /\.cr3$/i, raw: true },
 };
-function detectFormat(u8) {
+const isRaw = f => !!FORMATS[f.fmt].raw;
+function detectFormat(u8, name = '') {
   if (u8.length > 3 && u8[0] === 0xFF && u8[1] === 0xD8 && u8[2] === 0xFF) return 'jpeg';
   if (u8.length > 8 && startsWithStr(u8, '\x89PNG\r\n\x1a\n')) return 'png';
   if (u8.length > 12 && startsWithStr(u8, 'RIFF') && startsWithStr(u8, 'WEBP', 8)) return 'webp';
+  if (u8.length > 16 && startsWithStr(u8, 'ftyp', 4) && startsWithStr(u8, 'crx ', 8)) return 'cr3';
+  const tiff = u8.length > 16 && (startsWithStr(u8, 'II*\0') || startsWithStr(u8, 'MM\0*'));
+  if (tiff && startsWithStr(u8, 'CR', 8)) return 'cr2';
+  if (tiff && /\.pef$/i.test(name)) return 'pef';
   return null;
+}
+
+/* RAW で変更できないタグ（理由を返す） */
+const RAW_STRUCT_TAGS = new Set([0x00FE, 0x00FF, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0107, 0x0111, 0x0115, 0x0116, 0x0117, 0x011C,
+  0x0140, 0x0142, 0x0143, 0x0144, 0x0145, 0x014A, 0x0153, 0x0201, 0x0202]);
+function lockedReason(f, ifd, tag) {
+  if (!f || !isRaw(f)) return null;
+  if (ifd === 'ifd0' && (tag === 0x010F || tag === 0x0110)) return 'RAW現像ソフトが機種の判別に使うため、RAWでは変更できません';
+  if (tag === 0x927C) return 'メーカー独自の撮影データ（MakerNote）はRAW現像に必要なため、変更・削除できません';
+  if (ALL_POINTERS.has(tag) || (ifd === 'ifd0' && RAW_STRUCT_TAGS.has(tag))) return '画像データの構造を表すタグのため、RAWでは変更できません';
+  if (!TAGS[ifd][tag]) return '内容がわからないタグのため、RAWでは変更できません';
+  return null;
+}
+const ORIENT_CSS = { 2: 'scaleX(-1)', 3: 'rotate(180deg)', 4: 'scaleY(-1)', 5: 'rotate(90deg) scaleY(-1)', 6: 'rotate(90deg)', 7: 'rotate(90deg) scaleX(-1)', 8: 'rotate(-90deg)' };
+const rawTransform = f => ORIENT_CSS[+FIELD.short.get(f.exif, 'ifd0', 0x0112)] || '';
+function applyRawOrient(img, f) {
+  const o = +FIELD.short.get(f.exif, 'ifd0', 0x0112);
+  img.style.transform = rawTransform(f);
+  if (img.id === 'previewImg') img.classList.toggle('rot90', o >= 5 && o <= 8);
 }
 
 /* =====================================================================
@@ -1100,17 +1451,25 @@ async function addFiles(list) {
   for (const file of arr) {
     let u8;
     try { u8 = new Uint8Array(await file.arrayBuffer()); } catch (e) { skipped.push(file.name); continue; }
-    const fmt = detectFormat(u8);
+    const fmt = detectFormat(u8, file.name);
     if (!fmt) { skipped.push(file.name); continue; }
+    const raw = !!FORMATS[fmt].raw;
     const f = {
       id: state.nextId++, name: file.name, size: file.size, lastModified: file.lastModified, fmt, bytes: u8,
-      warnings: [], checked: true, outName: '', removeXmp: false, url: URL.createObjectURL(file), previewUrl: null, error: null,
+      warnings: [], checked: true, outName: '', removeXmp: false, url: raw ? null : URL.createObjectURL(file), previewUrl: null, error: null,
     };
     try {
-      f.container = FORMATS[fmt].mod.parse(u8);
-      f.hasXmp = f.container.hasXmp;
-      f.original = newExif(true);
-      if (f.container.tiff) {
+      if (raw) {
+        setRawPreviews(f);
+        f.container = FORMATS[fmt].mod.parse(u8, f.warnings);
+        f.original = f.container.exif;
+        f.hasXmp = f.container.hasXmp;
+      } else {
+        f.container = FORMATS[fmt].mod.parse(u8);
+        f.hasXmp = f.container.hasXmp;
+        f.original = newExif(true);
+      }
+      if (!raw && f.container.tiff) {
         try { f.original = parseTiff(f.container.tiff, f.warnings); }
         catch (e) { f.warnings.push(`Exifデータを解析できませんでした（${e.message}）。編集して保存すると新しいExifに置き換わります。`); }
       }
@@ -1132,6 +1491,7 @@ async function addFiles(list) {
 function buildOutput(f, { silent = false } = {}) {
   if (f.error) throw new Error(f.error);
   if (!isDirty(f)) return f.bytes; // 変更がなければ元のバイト列そのまま
+  if (isRaw(f)) return buildRawOutput(f);
   const mod = FORMATS[f.fmt].mod;
   let ex = f.exif;
   let tiff = isExifEmpty(ex) ? null : buildTiff(ex);
@@ -1147,6 +1507,17 @@ function buildOutput(f, { silent = false } = {}) {
   // 自己検証: 書き出した結果をもう一度読めることを確認
   const chk = mod.parse(out);
   if (tiff) parseTiff(chk.tiff, []);
+  return out;
+}
+function buildRawOutput(f) {
+  const mod = FORMATS[f.fmt].mod;
+  let ex = f.exif;
+  if (f.removeXmp && !f.container.xmpFixed) { ex = cloneExif(ex); delete ex.ifd0[0x02BC]; }
+  const out = mod.write(f.container, ex, f.original);
+  // 自己検証: 書き出した RAW を読み直し、Exif が意図どおりで、画像データ等の参照が元のままであること
+  const chk = mod.parse(out, []);
+  if (!['ifd0', 'exif', 'gps', 'interop'].every(k => ifdEqual(chk.exif[k], ex[k]))) throw new Error('書き出し結果の検証に失敗したため、保存を中止しました');
+  mod.check(f.container, chk);
   return out;
 }
 function extFor(f) {
@@ -1199,6 +1570,8 @@ function makeZip(files) {
   const parts = [], central = [], now = new Date();
   const t = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
   const d = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+  const total = files.reduce((s, x) => s + x.data.length + 120 + x.name.length * 6, 0);
+  if (total > 0xFFFFFFFF || files.length > 0xFFFF) throw new Error('ZIP にまとめられる上限（4GB）を超えます。「個別に保存」をお使いください。');
   let offset = 0;
   for (const { name, data } of files) {
     const nb = utf8.encode(name), crc = crc32(data);
@@ -1228,6 +1601,11 @@ function downloadOne(f) {
 }
 
 function refreshPreview(f) {
+  if (isRaw(f)) { // RAW は書き出さず、埋め込みプレビューを CSS で回転するだけ
+    const img = $('#previewImg');
+    if (img) applyRawOrient(img, f);
+    return;
+  }
   try {
     const out = buildOutput(f, { silent: true });
     if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
@@ -1254,7 +1632,7 @@ function listSub(f) {
 function listItemHtml(f) {
   return `<li class="file-item${f.id === state.currentId ? ' active' : ''}${isDirty(f) ? ' dirty' : ''}" data-id="${f.id}">
     <input type="checkbox" class="chk" ${f.checked ? 'checked' : ''} aria-label="一括処理・保存の対象にする">
-    <img class="thumb" loading="lazy" decoding="async" src="${f.url}" alt="">
+    <img class="thumb${isRaw(f) ? ' raw' : ''}" loading="lazy" decoding="async" src="${f.listUrl || f.url}" alt=""${isRaw(f) && rawTransform(f) ? ` style="transform:${rawTransform(f)}"` : ''}>
     <div class="fi-text"><div class="fi-name" title="${esc(f.name)}">${esc(f.name)}</div><div class="fi-sub">${listSub(f)}</div></div>
     <span class="dirty-dot" title="未保存の変更あり"></span>
   </li>`;
@@ -1268,6 +1646,7 @@ function updateListItem(f) {
   if (!li) return;
   li.classList.toggle('dirty', isDirty(f));
   $('.fi-sub', li).innerHTML = listSub(f);
+  if (isRaw(f)) applyRawOrient($('.thumb', li), f);
 }
 function updateCounts() {
   const n = state.files.length, c = state.files.filter(f => f.checked).length;
@@ -1302,7 +1681,9 @@ function renderActiveTab() {
 function textField(label, kind, ifd, tag, { multiline = false, hint = '', placeholder = '' } = {}) {
   const f = current(), v = FIELD[kind].get(f.exif, ifd, tag);
   const name = tagInfo(ifd, tag)[0];
-  const attrs = `data-kind="${kind}" data-ifd="${ifd}" data-tag="${tag}" placeholder="${esc(placeholder)}" spellcheck="false"`;
+  const lock = lockedReason(f, ifd, tag);
+  if (lock) hint = lock;
+  const attrs = `data-kind="${kind}" data-ifd="${ifd}" data-tag="${tag}" placeholder="${esc(placeholder)}" spellcheck="false"${lock ? ' readonly' : ''}`;
   const input = multiline ? `<textarea ${attrs} rows="2">${esc(v)}</textarea>` : `<input type="text" ${attrs} value="${esc(v)}">`;
   return `<div class="field" data-cmp="${ifd}:${tag}"><label>${label}<small>${name}</small></label>${input}${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
 }
@@ -1329,18 +1710,22 @@ function renderEditor() {
   const ex = f.exif, gps = getGps(ex), gpsMs = getGpsDateMs(ex);
   const orient = FIELD.short.get(ex, 'ifd0', 0x0112), rating = FIELD.rating.get(ex);
   const mt = new Date(f.lastModified);
+  const raw = isRaw(f);
   const chips = [
-    FORMATS[f.fmt].label, fmtSize(f.size),
+    raw ? `RAW（${FORMATS[f.fmt].label}）` : FORMATS[f.fmt].label, fmtSize(f.size),
     `<span id="dimChip">—</span>`,
     isExifEmpty(f.original) ? '元ファイルにExifなし' : `バイト順 ${f.original.le ? 'II（リトルエンディアン）' : 'MM（ビッグエンディアン）'}`,
     ...(ex.thumb ? ['サムネイルあり'] : []),
   ].map(c => `<span class="chip">${c}</span>`).join('') + (f.hasXmp ? `<span class="chip warn" title="XMPはこのアプリでは編集されません。写真管理アプリによってはXMPの日時が優先される場合があります。">XMPあり（未編集）</span>` : '');
   const shoot = shootingSummary(ex);
+  const rawNote = raw ? `<div class="raw-note">RAW ファイルは、画像データとメーカー独自情報（MakerNote）をそのまま残し、Exif の部分だけを書き換えて保存します。
+    プレビューはファイルに埋め込まれた JPEG です。メーカー・機種と、画像の構造を表すタグは変更できません。${f.container?.xmpFixed && f.hasXmp ? 'CR3 の XMP は削除できません。' : ''}
+    念のため元のファイルは残しておいてください。</div>` : '';
 
   box.innerHTML = `
   <div class="card">
     <div class="editor-head">
-      <div class="preview"><img id="previewImg" src="${f.previewUrl || f.url}" alt="プレビュー"></div>
+      <div class="preview"><img id="previewImg"${raw ? ' class="raw"' : ''} src="${f.previewUrl || f.url}" alt="プレビュー"></div>
       <div class="meta-info">
         <h2>${esc(f.name)}</h2>
         <div class="chips">${chips}</div>
@@ -1352,9 +1737,10 @@ function renderEditor() {
         <div class="card-actions">
           <button class="btn primary" data-act="save-one">このファイルを保存</button>
           <button class="btn" data-act="reset-one">変更をリセット</button>
-          <button class="btn danger" data-act="strip-one" title="Exifをすべて削除します（保存するまで元に戻せます）">Exifをすべて削除</button>
-          ${f.hasXmp ? `<label class="btn small ghost"><input type="checkbox" data-act="toggle-xmp" ${f.removeXmp ? 'checked' : ''}> XMPも削除して保存</label>` : ''}
+          ${raw ? '' : `<button class="btn danger" data-act="strip-one" title="Exifをすべて削除します（保存するまで元に戻せます）">Exifをすべて削除</button>`}
+          ${f.hasXmp && !f.container?.xmpFixed ? `<label class="btn small ghost"><input type="checkbox" data-act="toggle-xmp" ${f.removeXmp ? 'checked' : ''}> XMPも削除して保存</label>` : ''}
         </div>
+        ${rawNote}
         ${f.warnings.length ? `<ul class="warnings">${f.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
       </div>
     </div>
@@ -1454,10 +1840,16 @@ function renderEditor() {
   </section>`;
 
   const img = $('#previewImg');
-  img.onload = () => { const c = $('#dimChip'); if (c) c.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`; };
+  img.onload = () => {
+    const c = $('#dimChip');
+    if (!c) return;
+    if (!raw) c.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
+    else c.textContent = f.rawPreview ? `埋め込みプレビュー ${f.rawPreview.w} × ${f.rawPreview.h} px` : 'プレビューなし';
+  };
   updateMapLinks();
   refreshChanged(f);
-  if (!f.previewUrl && !entryEq(f.exif.ifd0[0x0112], f.original.ifd0[0x0112])) refreshPreview(f);
+  if (raw) applyRawOrient(img, f);
+  else if (!f.previewUrl && !entryEq(f.exif.ifd0[0x0112], f.original.ifd0[0x0112])) refreshPreview(f);
 }
 function refreshChanged(f) {
   for (const el of $$('#tab-edit [data-cmp]')) {
@@ -1607,7 +1999,7 @@ function renderTags() {
   if (f.error) { box.innerHTML = `<p class="hint warn">このファイルは読み込めませんでした: ${esc(f.error)}</p>`; return; }
   const ex = f.exif, org = f.original;
   let html = `<div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-    <div><b>${esc(f.name)}</b> <span class="hint">のすべてのタグ（変更は黄色、削除は取り消し線で表示）</span></div>
+    <div><b>${esc(f.name)}</b> <span class="hint">のすべてのタグ（変更は黄色、削除は取り消し線で表示）${f.fmt === 'cr3' ? '。CR3 のメーカー独自情報（CMT3）は表示していません' : ''}</span></div>
     <div class="btn-row"><button class="btn primary small" data-tact="add">＋ タグを追加</button><button class="btn small" data-tact="reset">変更をリセット</button></div>
   </div>`;
   let any = false;
@@ -1628,13 +2020,17 @@ function renderTags() {
         <td><div>${esc(ja)}</div><div class="tagname">${esc(name)}</div></td>
         <td class="type">${TYPE_NAME[e.type]}<br>×${e.count}</td>
         <td class="val">${esc(valueText(k, tag, e, ex.le))}${fr ? `<span class="fr">（${esc(fr)}）</span>` : ''}</td>
-        <td class="ops">${cur
+        <td class="ops">${lockedReason(f, k, tag) && cur
+          ? `<span class="locked" title="${esc(lockedReason(f, k, tag))}">変更不可</span>`
+          : cur
           ? `${big ? '' : `<button class="btn small" data-tact="edit" data-ifd="${k}" data-tag="${tag}">編集</button> `}<button class="btn small danger" data-tact="del" data-ifd="${k}" data-tag="${tag}">削除</button>`
           : `<button class="btn small" data-tact="restore" data-ifd="${k}" data-tag="${tag}">復元</button>`}</td>
       </tr>`;
     }
     html += `</tbody></table></div>`;
-    if (k === 'exif' && ex.exif[0x927C]) html += `<p class="hint">※ MakerNote（メーカー独自情報）は保存時に位置が変わるため、メーカーによっては専用ソフトで読めなくなることがあります。不要なら削除してください。</p>`;
+    if (k === 'exif' && ex.exif[0x927C]) html += isRaw(f)
+      ? `<p class="hint">※ RAW では MakerNote（メーカー独自情報）を元の位置のまま残すため、現像ソフトでの読み取りに影響しません。</p>`
+      : `<p class="hint">※ MakerNote（メーカー独自情報）は保存時に位置が変わるため、メーカーによっては専用ソフトで読めなくなることがあります。不要なら削除してください。</p>`;
     html += `</section>`;
   }
   if (ex.thumb || org.thumb) {
@@ -1654,7 +2050,7 @@ function onTagsClick(ev) {
   switch (b.dataset.tact) {
     case 'add': openTagDialog(f, null, null); return;
     case 'edit': openTagDialog(f, ifd, tag); return;
-    case 'del': delete f.exif[ifd][tag]; break;
+    case 'del': if (lockedReason(f, ifd, tag)) return; delete f.exif[ifd][tag]; break;
     case 'restore': f.exif[ifd][tag] = f.original[ifd][tag]; break;
     case 'del-thumb': f.exif.thumb = null; f.exif.ifd1 = {}; break;
     case 'restore-thumb': f.exif.thumb = f.original.thumb; f.exif.ifd1 = { ...f.original.ifd1 }; break;
@@ -1681,7 +2077,7 @@ function typeHint(type, sk) {
 function fillDlgTags() {
   const ifd = $('#dlgIfd').value, f = dlg.f;
   const opts = Object.entries(TAGS[ifd])
-    .filter(([t]) => !ALL_POINTERS.has(+t) && !f.exif[ifd][t])
+    .filter(([t]) => !ALL_POINTERS.has(+t) && !f.exif[ifd][t] && !lockedReason(f, ifd, +t))
     .map(([t, [n, ja]]) => `<option value="${t}">${hex(+t)}  ${esc(ja)}（${esc(n)}）</option>`).join('');
   $('#dlgTag').innerHTML = opts + '<option value="custom">その他（タグIDを指定）</option>';
   onDlgTagChange();
@@ -1713,7 +2109,7 @@ function openTagDialog(f, ifd, tag) {
   dlg.mode = ifd ? 'edit' : 'add';
   dlg.ifd = ifd;
   dlg.tag = tag;
-  const ifds = IFD_KEYS.filter(k => k !== 'ifd1' || f.exif.thumb);
+  const ifds = (f.container?.editableIfds || IFD_KEYS).filter(k => k !== 'ifd1' || f.exif.thumb);
   $('#dlgIfd').innerHTML = ifds.map(k => `<option value="${k}">${IFD_LABEL[k]}</option>`).join('');
   $('#dlgType').innerHTML = TYPE_NAME.map((n, i) => i ? `<option value="${i}">${n}</option>` : '').join('');
   $('#dlgIfd').disabled = dlg.mode === 'edit';
@@ -1771,6 +2167,7 @@ function submitTagDialog(ev) {
   try {
     if (tag == null) throw new Error('タグIDを16進数で入力してください（例: 0x9C9B）');
     if (ALL_POINTERS.has(tag)) throw new Error('このタグは構造用のため直接追加できません');
+    if (lockedReason(f, ifd, tag)) throw new Error(lockedReason(f, ifd, tag));
     if (dlg.mode === 'add' && f.exif[ifd][tag] && !confirm('このタグはすでにあります。上書きしますか？')) return;
     const entry = parseValueInput(+$('#dlgType').value, $('#dlgValue').value, specialKind(ifd, tag), f.exif.le);
     f.exif[ifd][tag] = entry;
@@ -1863,6 +2260,7 @@ function renderBatch() {
         : `<input type="text" class="bt-val" data-i="${i}" spellcheck="false">`}</td></tr>`).join('')}
     </table>
     <div class="card-actions"><button class="btn primary" data-bact="text">チェックした項目を適用</button></div>
+    <div class="hint">RAW ファイルのメーカー・機種は変更されません。</div>
   </section>
 
   <section class="card">
@@ -1888,6 +2286,7 @@ function renderBatch() {
       <button class="btn" data-bact="del-serial">シリアル番号・所有者を削除</button>
       <button class="btn" data-bact="del-xmp">XMP も削除して保存</button>
     </div>
+    <div class="hint">RAW ファイルは「Exif をすべて削除」「MakerNote を削除」の対象外です（現像に必要な情報のため）。CR3 の XMP は削除できません。</div>
     <div class="card-actions"><button class="btn" data-bact="reset">チェックしたファイルの変更をリセット</button></div>
   </section>`;
   updateCounts();
@@ -1961,7 +2360,10 @@ function onBatchClick(ev) {
       if (!rows.length) { toast('適用する項目にチェックを入れてください', 'warn'); return; }
       const vals = rows.map(i => [BATCH_TEXT[i], $(`#tab-batch .bt-val[data-i="${i}"]`).value]);
       batchApply('テキスト項目を設定', f => {
-        for (const [[kind, ifd, tag], v] of vals) FIELD[kind].set(f.exif, ifd, tag, kind === 'ascii' ? v.replace(/\s+$/, '') : v);
+        for (const [[kind, ifd, tag], v] of vals) {
+          if (lockedReason(f, ifd, tag)) continue; // RAW のメーカー・機種は変更しない
+          FIELD[kind].set(f.exif, ifd, tag, kind === 'ascii' ? v.replace(/\s+$/, '') : v);
+        }
       });
       break;
     }
@@ -1981,16 +2383,17 @@ function onBatchClick(ev) {
     case 'gps-del': batchApply('GPS 情報を削除', f => { if (!ifdHasEntries(f.exif, 'gps')) return false; f.exif.gps = {}; }); break;
     case 'strip':
       if (!confirm(`チェックした ${targets().length} 件のExifをすべて削除します。よろしいですか？\n（保存するまでは「変更をリセット」で戻せます）`)) return;
-      batchApply('Exif を削除', f => { if (isExifEmpty(f.exif)) return false; f.exif = newExif(f.exif.le); });
+      batchApply('Exif を削除', f => { if (isRaw(f) || isExifEmpty(f.exif)) return false; f.exif = newExif(f.exif.le); });
+      if (targets().some(isRaw)) toast('RAW ファイルは Exif をすべて削除すると現像できなくなるため、対象外にしました', 'warn', 6000);
       break;
     case 'del-thumb': batchApply('サムネイルを削除', f => { if (!f.exif.thumb) return false; f.exif.thumb = null; f.exif.ifd1 = {}; }); break;
-    case 'del-makernote': batchApply('MakerNote を削除', f => { if (!f.exif.exif[0x927C]) return false; delete f.exif.exif[0x927C]; }); break;
+    case 'del-makernote': batchApply('MakerNote を削除', f => { if (isRaw(f) || !f.exif.exif[0x927C]) return false; delete f.exif.exif[0x927C]; }); break;
     case 'del-serial': batchApply('シリアル番号・所有者を削除', f => {
       let d = false;
       for (const t of [0xA430, 0xA431, 0xA435, 0xA420]) if (f.exif.exif[t]) { delete f.exif.exif[t]; d = true; }
       return d;
     }); break;
-    case 'del-xmp': batchApply('XMP を削除', f => { if (!f.hasXmp) return false; f.removeXmp = true; }); break;
+    case 'del-xmp': batchApply('XMP を削除', f => { if (!f.hasXmp || f.container?.xmpFixed) return false; f.removeXmp = true; }); break;
     case 'reset': batchApply('変更をリセット', f => { if (!isDirty(f)) return false; resetFile(f); }); break;
   }
 }
@@ -2019,7 +2422,7 @@ function bind() {
     const rm = state.files.filter(f => f.checked);
     if (!rm.length) { toast('チェックされたファイルがありません', 'warn'); return; }
     if (rm.some(isDirty) && !confirm('未保存の変更があるファイルが含まれています。リストから外しますか？')) return;
-    for (const f of rm) { URL.revokeObjectURL(f.url); if (f.previewUrl) URL.revokeObjectURL(f.previewUrl); if (f.thumbUrl) URL.revokeObjectURL(f.thumbUrl); }
+    for (const f of rm) for (const u of new Set([f.url, f.listUrl, f.previewUrl, f.thumbUrl])) if (u && u.startsWith('blob:')) URL.revokeObjectURL(u);
     state.files = state.files.filter(f => !f.checked);
     if (!current()) state.currentId = state.files[0]?.id ?? null;
     renderAll();
@@ -2037,7 +2440,9 @@ function bind() {
     const items = exportList(targets());
     if (!items.length) return;
     const d = new Date();
-    saveBlob(makeZip(items), `exif_edited_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.zip`);
+    let zip;
+    try { zip = makeZip(items); } catch (e) { toast(e.message, 'error', 7000); return; }
+    saveBlob(zip, `exif_edited_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.zip`);
     toast(`${items.length} ファイルを ZIP にまとめました`);
   };
   $('#dlEach').onclick = () => {
