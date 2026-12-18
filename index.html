@@ -1109,13 +1109,13 @@ const CR3 = {
 function scanJpeg(u8, s) {
   const n = u8.length;
   let p = s + 2, w = 0, h = 0, sos = false;
-  while (p + 4 <= n) {
+  while (p + 2 <= n) { // JPEG がファイル末尾ちょうどで終わる場合（PEF の大きいプレビュー）もあるので 2 バイトで判定
     if (u8[p] !== 0xFF) return null;
     const m = u8[p + 1];
     if (m === 0xFF) { p++; continue; }
     if (m === 0xD9) return w && h && sos ? { s, e: p + 2, w, h } : null;
     if (m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { p += 2; continue; }
-    if (m === 0xD8 || m === 0x00) return null;
+    if (m === 0xD8 || m === 0x00 || p + 4 > n) return null;
     const L = (u8[p + 2] << 8) | u8[p + 3];
     if (L < 2 || p + 2 + L > n) return null;
     if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
@@ -1842,7 +1842,7 @@ function renderEditor() {
   const img = $('#previewImg');
   img.onload = () => {
     const c = $('#dimChip');
-    if (!c) return;
+    if (!c || !img.isConnected || current() !== f) return; // 別のファイルに切り替えた後に古い画像の読み込みが終わった場合は無視
     if (!raw) c.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
     else c.textContent = f.rawPreview ? `埋め込みプレビュー ${f.rawPreview.w} × ${f.rawPreview.h} px` : 'プレビューなし';
   };
